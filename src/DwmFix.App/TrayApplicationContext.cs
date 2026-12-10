@@ -11,7 +11,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private readonly Icon _appIcon;
     private readonly NotifyIcon _trayIcon;
     private readonly SingleInstancePipeServer _pipeServer;
+    private readonly SynchronizationContext _uiContext;
     private AppSettings _settings;
+    private bool _exiting;
     private SettingsForm? _settingsForm;
 
     public TrayApplicationContext(bool startedFromStartup)
@@ -25,10 +27,20 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _appIcon = LoadAppIcon();
         _trayIcon = CreateTrayIcon();
 
+        // This runs before Application.Run and before any Control exists, so WinForms has not
+        // installed its SynchronizationContext yet. SystemEvents captures the current context when
+        // a handler subscribes: with none, it raises the event on its own background thread, and
+        // the handler then created stimulus windows on that thread, which eventually hung the app.
+        if (SynchronizationContext.Current is not WindowsFormsSynchronizationContext)
+        {
+            SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+        }
+
+        _uiContext = SynchronizationContext.Current!;
+
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
 
-        var context = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
-        _pipeServer = new SingleInstancePipeServer(context, HandleInstanceCommand);
+        _pipeServer = new SingleInstancePipeServer(_uiContext, HandleInstanceCommand);
         _pipeServer.Start();
 
         SaveAndApply(refreshMenu: true);
@@ -45,6 +57,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
     protected override void ExitThreadCore()
     {
+        _exiting = true;
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         _settingsForm?.Close();
         _pipeServer.Dispose();
@@ -216,8 +229,18 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
     private void OnDisplaySettingsChanged(object? sender, EventArgs e)
     {
-        _stimulusManager.Apply(_settings);
-        RefreshTrayMenu();
+        // Always hop to the UI thread, whatever thread SystemEvents raised this on: windows and
+        // the tray menu must only be created and touched by the thread that runs the message loop.
+        _uiContext.Post(_ =>
+        {
+            if (_exiting)
+            {
+                return;
+            }
+
+            _stimulusManager.Apply(_settings);
+            RefreshTrayMenu();
+        }, null);
     }
 
     private static Icon LoadAppIcon()
